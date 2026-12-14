@@ -3,13 +3,13 @@ import{capacityConflict}from'./capacity.mjs?v=global-rules1';
 import{requirements,staffing,applySourceRow,monthlyQuota,requestQuotaError,calendar,initial,counts,validate,readiness,display,codes,clone,parsePreferenceCSV}from'./engine.mjs?v=locked-off1';
 const apiBase=(window.ROSTER_API_BASE||'').replace(/\/$/,'');
 const authHeaders=()=>({authorization:'Bearer '+(sessionStorage.getItem('roster-session')||'')});
-async function apiFetch(path,options={}){const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),15000);try{return await fetch(apiBase+path,{...options,signal:controller.signal});}finally{clearTimeout(timer);}}
+async function apiFetch(path,options={}){const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),15000);const signal=options.signal?AbortSignal.any([controller.signal,options.signal]):controller.signal;try{return await fetch(apiBase+path,{...options,signal});}finally{clearTimeout(timer);}}
 function showConnectionError(error){const bar=document.getElementById('sync-bar'),title=document.getElementById('sync-title'),detail=document.getElementById('sync-detail'),retry=document.getElementById('sync-now');bar?.classList.add('error');if(title)title.textContent='เชื่อมต่อระบบส่วนกลางไม่ได้';if(detail)detail.textContent=error?.name==='AbortError'?'ระบบไม่ตอบกลับภายใน 15 วินาที กรุณากด “ลองเชื่อมต่อใหม่”':'ไม่สามารถติดต่อบริการบัญชีและตารางเวรได้ กรุณากด “ลองเชื่อมต่อใหม่” หรือติดต่อผู้ดูแลระบบ';if(retry){retry.disabled=false;retry.textContent='↻ ลองเชื่อมต่อใหม่';retry.onclick=()=>location.reload();}}
 let authResponse,auth;
 try{authResponse=await apiFetch('/api/session',{headers:authHeaders()});if(!authResponse.ok){location.replace('./');throw Error('Admin login required');}auth=await authResponse.json();}catch(error){if(error.message==='Admin login required')throw error;showConnectionError(error);throw error;}
 if(!auth.owner){location.replace('./');throw Error('Admin login required');}
 const $=id=>document.getElementById(id),months=['มกราคม','กุมภาพันธ์','มีนาคม','เมษายน','พฤษภาคม','มิถุนายน','กรกฎาคม','สิงหาคม','กันยายน','ตุลาคม','พฤศจิกายน','ธันวาคม'],days=['อา','จ','อ','พ','พฤ','ศ','ส'],key='roster-studio-v1';
-let state,mode='source',worker=null,cell=null,person=null,syncing=false,lastSync=0,syncPromise=null,preparing=false,cellCapacity=null,syncedRoster=null;
+let state,mode='source',worker=null,cell=null,person=null,lastSync=0,syncPromise=null,syncController=null,preparing=false,cellCapacity=null,syncedRoster=null;
 const escape=v=>String(v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 // Month strip: six months from the current Bangkok month, each month's work kept separately in this browser.
 const archiveKey='roster-studio-months',MONTHS_SHOWN=6,MONTHS_MAX=12;let winStart=0;
@@ -430,16 +430,14 @@ $('roster-history').onchange=e=>{
  e.target.value='';
 };
 function finish(){worker?.terminate();worker=null;$('generate').disabled=false;if($('generate-from-issues'))$('generate-from-issues').disabled=false;$('generate').textContent='✦ จัดเวรอัตโนมัติ';$('cancel').hidden=true;}
-$('generate').onclick=async()=>{
+$('generate').onclick=()=>{
  if(worker||preparing||state.locked)return;
- preparing=true;renderActions();$('generate').textContent='กำลังโหลดความประสงค์…';notice('กำลังโหลดความประสงค์ล่าสุดก่อนจัดเวร');
+ syncController?.abort();
  try{
-  if(!await syncPreferences())throw Error('ยังเริ่มจัดเวรไม่ได้ เพราะโหลดความประสงค์ล่าสุดไม่สำเร็จ กรุณาเข้าสู่ระบบใหม่หากหมดเวลา');
-  if(state.locked)throw Error('ตารางนี้บันทึกและล็อกแล้ว กรุณาปลดล็อกก่อนจัดใหม่');
   const {year,month,people,source,holidays,apart,spacing,noNightAfterV}=state;
   const input=clone({staffing:staffing(state),year,month,people,source,holidays,apart,spacing,noNightAfterV});
   worker=new Worker(new URL('./worker.mjs?v=rules3',import.meta.url),{type:'module'});
-  $('generate').textContent='กำลังจัดเวร…';$('cancel').hidden=false;notice('กำลังจัดเวรให้ครบทุกวัน โดยคงเวรที่กำหนดไว้');
+  $('generate').textContent='กำลังจัดเวร…';$('cancel').hidden=false;notice('กำลังจัดเวรจากข้อมูลในตารางเดือนนี้ โดยคงเวรที่กำหนดไว้');
   const fail=message=>{finish();notice(message+(state.shifts?' · ยังแสดงผลจากรอบก่อน':''),true);$('notice').scrollIntoView({behavior:'smooth',block:'center'});};
   worker.onmessage=e=>{const r=e.data;if(r.type==='progress')notice(`กำลังจัดเวร · ตรวจแล้ว ${r.tries} ทางเลือก · เหลือ ${r.remaining} เวรในร่างที่ใกล้ที่สุด`);else if(r.type==='done'){
    const check=validate(input,r.shifts);
@@ -456,12 +454,12 @@ $('generate').onclick=async()=>{
    comparison+=' · '+r.solver;
    state.shifts=r.shifts;state.quotaPreview=preview;mode='result';finish();save();render();
    if(preview){notice('เปิดตารางร่างแล้ว ดูยอดรายคนและเวรที่ยังขาดใต้ตาราง'+comparison);$('table').closest('.schedule-panel').scrollIntoView({behavior:'smooth',block:'start'});}
-   else notice('จัดเวรเสร็จแล้ว บ่าย 2 คน ดึก 1 คนครบทุกวัน และยอดรวมต่างกันไม่เกิน 1 ครั้ง'+comparison);
+   else notice('จัดเวรจากข้อมูลในตารางเสร็จแล้วและผ่านการตรวจเงื่อนไข'+comparison);
   }else fail(r.message||'จัดเวรไม่สำเร็จ กรุณาลองใหม่');};
   worker.onerror=()=>fail('โหลดโปรแกรมจัดเวรไม่สำเร็จ กรุณารีเฟรชหน้าเว็บแล้วกดจัดเวรอีกครั้ง');
   worker.postMessage(input);
  }catch(error){finish();notice(error.message,true);$('notice').scrollIntoView({behavior:'smooth',block:'center'});}
- finally{preparing=false;renderActions();if($('generate-from-issues'))$('generate-from-issues').disabled=!!worker;}
+ finally{renderActions();}
 };$('cancel').onclick=()=>{finish();notice('หยุดค้นหาแล้ว ตารางเดิมยังคงอยู่');};
 const cloudMonth=()=>`${state.year}-${String(state.month).padStart(2,'0')}`;
 function renderExcludedPeople(people,locked){
@@ -508,7 +506,19 @@ function renderSync(status){
  $('sync-detail').textContent='ส่งความประสงค์แล้ว '+submitted.length+'/'+status.length+' คน'+(latest?' · ส่งล่าสุด '+new Date(latest).toLocaleString('th-TH',{dateStyle:'medium',timeStyle:'short'}):'');
  $('sync-pending').innerHTML=group('มีรายการแล้ว',withEntries,'has-roster-entries')+group('ยังไม่มีรายการ',withoutEntries,'no-roster-entries');
 }
-function syncPreferences(){if(syncPromise)return syncPromise;if(worker)return Promise.resolve(false);syncPromise=loadPreferences().finally(()=>syncPromise=null);return syncPromise;}
+function syncPreferences(){
+ if(worker)return Promise.resolve(false);
+ if(syncPromise&&!syncController.signal.aborted)return syncPromise;
+ const controller=new AbortController();
+ syncController=controller;
+ syncPromise=loadPreferences(controller.signal).finally(()=>{
+  if(syncController!==controller)return;
+  syncPromise=null;
+  syncController=null;
+  $('sync-now').disabled=false;
+ });
+ return syncPromise;
+}
 async function saveHolidays(holidays){
  if(preparing||worker||state.locked)return;
  const month=cloudMonth();
@@ -526,14 +536,12 @@ async function saveHolidays(holidays){
  finally{preparing=false;renderActions();}
 }
 $('share-holidays').onclick=()=>saveHolidays(state.holidays);
-async function loadPreferences(){
- syncing=true;
+async function loadPreferences(signal){
  $('sync-now').disabled=true;
  const month=cloudMonth();
- renderExcludedPeople([],false);
  try{
-  const result=await cloudRequest('/api/aggregate?month='+month);
-  if(month!==cloudMonth())return false;
+  const result=await cloudRequest('/api/aggregate?month='+month,{signal});
+  if(signal.aborted||month!==cloudMonth())return false;
   rulesReady=true;
   sharedRules=result.sharedRules??null;
   rulesRevision=result.rulesRevision??null;
@@ -607,13 +615,17 @@ async function loadPreferences(){
   }
   return true;
  }catch(error){
+  if(signal.aborted){
+   if(signal===syncController?.signal){
+    $('sync-title').textContent='ใช้ข้อมูลที่เปิดอยู่ในตาราง';
+    $('sync-detail').textContent='กด “โหลดล่าสุด” เมื่อต้องการดึงความประสงค์จากระบบส่วนกลาง';
+   }
+   return false;
+  }
   $('sync-bar').classList.add('error');
   $('sync-title').textContent='โหลดความประสงค์ไม่ได้';
-  $('sync-detail').textContent=error.message;
+  $('sync-detail').textContent='ยังจัดเวรจากข้อมูลในตารางได้ · '+error.message;
   return false;
- }finally{
-  syncing=false;
-  $('sync-now').disabled=false;
  }
 }
 $('month-prev').onclick=()=>stepMonth(-1);$('month-next').onclick=()=>stepMonth(1);$('month-tabs').onclick=e=>{const b=e.target.closest('[data-ym]');if(b){const[y,m]=b.dataset.ym.split('-').map(Number);switchMonth(y,m);}};
